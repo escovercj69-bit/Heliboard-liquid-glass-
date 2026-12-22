@@ -1,0 +1,628 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 814f6aa..56b99ec 100755
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -11,7 +11,7 @@ android {
+ 
+     defaultConfig {
+         applicationId = "helium314.keyboard"
+-        minSdk = 21
++        minSdk = 28
+         targetSdk = 37
+         versionCode = 4301
+         versionName = "4.3-beta2"
+@@ -76,6 +76,7 @@ android {
+         viewBinding = true
+         buildConfig = true
+         compose = true
++        aidl = true
+     }
+ 
+     externalNativeBuild {
+@@ -136,6 +137,11 @@ dependencies {
+     implementation("sh.calvin.reorderable:reorderable:3.1.0") // for easier re-ordering
+     implementation("com.github.skydoves:colorpicker-compose:1.1.3") // for user-defined colors, newer requires minSdk 23
+ 
++    // liquid glass
++    implementation("dev.rikka.shizuku:api:13.1.5")
++    implementation("dev.rikka.shizuku:provider:13.1.5")
++    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:6.1")
++
+     // test
+     testImplementation(kotlin("test"))
+     testImplementation("junit:junit:4.13.2")
+diff --git a/app/proguard-rules.pro b/app/proguard-rules.pro
+index 5af7eb4..69021e0 100644
+--- a/app/proguard-rules.pro
++++ b/app/proguard-rules.pro
+@@ -12,3 +12,8 @@
+ # after upgrading to gradle 8, stack traces contain "unknown source"
+ -keepattributes SourceFile,LineNumberTable
+ -dontobfuscate
++
++# liquid glass
++-keep class helium314.keyboard.latin.glass.** { *; }
++-keep class rikka.shizuku.** { *; }
++-keep class org.lsposed.hiddenapibypass.** { *; }
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 82e5e45..035e6fd 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -123,6 +123,23 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
+                 android:name="android.support.FILE_PROVIDER_PATHS"
+                 android:resource="@xml/gesture_data_path"/>
+         </provider>
++        <activity
++            android:name="helium314.keyboard.latin.glass.GlassSettingsActivity"
++            android:label="Glass settings"
++            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
++            android:exported="true">
++            <intent-filter>
++                <action android:name="android.intent.action.MAIN" />
++                <category android:name="android.intent.category.LAUNCHER" />
++            </intent-filter>
++        </activity>
++        <provider
++            android:name="rikka.shizuku.ShizukuProvider"
++            android:authorities="${applicationId}.shizuku"
++            android:multiprocess="false"
++            android:enabled="true"
++            android:exported="true"
++            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+     </application>
+ 
+     <queries>
+diff --git a/app/src/main/aidl/helium314/keyboard/latin/glass/ICaptureService.aidl b/app/src/main/aidl/helium314/keyboard/latin/glass/ICaptureService.aidl
+new file mode 100644
+index 0000000..e6b6501
+--- /dev/null
++++ b/app/src/main/aidl/helium314/keyboard/latin/glass/ICaptureService.aidl
+@@ -0,0 +1,6 @@
++package helium314.keyboard.latin.glass;
++
++interface ICaptureService {
++    Bundle capture(in Bundle args) = 1;
++    void destroy() = 16777114; // reserved by Shizuku
++}
+diff --git a/app/src/main/java/helium314/keyboard/keyboard/KeyboardSwitcher.kt b/app/src/main/java/helium314/keyboard/keyboard/KeyboardSwitcher.kt
+index 48262d5..a9bb385 100644
+--- a/app/src/main/java/helium314/keyboard/keyboard/KeyboardSwitcher.kt
++++ b/app/src/main/java/helium314/keyboard/keyboard/KeyboardSwitcher.kt
+@@ -256,6 +256,10 @@ class KeyboardSwitcher private constructor() {
+         // Has to be subtracted after calculating touchableRegion
+         visibleTopY -= latinIME.emojiSearchActivityHeight
+ 
++        // optional: keep the app behind the keyboard
++        if (helium314.keyboard.latin.glass.LiquidGlass.floatOverApps(themeContext) && !Settings.getValues().mIsFloatingKeyboard)
++            visibleTopY = inputHeight
++
+         outInsets.contentTopInsets = visibleTopY
+         outInsets.visibleTopInsets = visibleTopY
+         insetsUpdater.setInsets(outInsets, inputView.root)
+diff --git a/app/src/main/java/helium314/keyboard/keyboard/KeyboardView.java b/app/src/main/java/helium314/keyboard/keyboard/KeyboardView.java
+index f6ab538..ac3686c 100644
+--- a/app/src/main/java/helium314/keyboard/keyboard/KeyboardView.java
++++ b/app/src/main/java/helium314/keyboard/keyboard/KeyboardView.java
+@@ -99,6 +99,18 @@ public class KeyboardView extends View {
+     private final Paint mPaint = new Paint();
+     private final Paint.FontMetrics mFontMetrics = new Paint.FontMetrics();
+ 
++    private int mGlassKeyAlpha = -1;
++
++    /** translucent keys so the liquid glass shows through */
++    public void setGlassKeyAlpha(final int alpha) {
++        if (alpha == mGlassKeyAlpha) return;
++        mGlassKeyAlpha = alpha;
++        mKeyBackground.mutate().setAlpha(alpha);
++        mFunctionalKeyBackground.mutate().setAlpha(alpha);
++        mSpacebarBackground.mutate().setAlpha(alpha);
++        invalidateAllKeys();
++    }
++
+     public KeyboardView(final Context context, final AttributeSet attrs) {
+         this(context, attrs, R.attr.keyboardViewStyle);
+     }
+diff --git a/app/src/main/java/helium314/keyboard/latin/InputView.java b/app/src/main/java/helium314/keyboard/latin/InputView.java
+index 89660b0..19c7421 100644
+--- a/app/src/main/java/helium314/keyboard/latin/InputView.java
++++ b/app/src/main/java/helium314/keyboard/latin/InputView.java
+@@ -108,6 +108,7 @@ public final class InputView extends FrameLayout {
+ 
+     private Unit onNextLayout(View v) {
+         Settings.getValues().mColors.setBackground(findViewById(R.id.main_keyboard_frame), ColorType.MAIN_BACKGROUND);
++        helium314.keyboard.latin.glass.LiquidGlass.attach(findViewById(R.id.main_keyboard_frame));
+ 
+         // Work around inset application being unreliable
+         requestApplyInsets();
+diff --git a/app/src/main/java/helium314/keyboard/latin/LatinIME.java b/app/src/main/java/helium314/keyboard/latin/LatinIME.java
+index b2439a0..5747dcf 100644
+--- a/app/src/main/java/helium314/keyboard/latin/LatinIME.java
++++ b/app/src/main/java/helium314/keyboard/latin/LatinIME.java
+@@ -923,6 +923,7 @@ public class LatinIME extends InputMethodService implements
+             mKeyboardSwitcher.onWindowShown();
+             setNavigationBarColor();
+             workaroundForHuaweiStatusBarIssue();
++            helium314.keyboard.latin.glass.LiquidGlass.start();
+         }
+     }
+ 
+@@ -930,6 +931,7 @@ public class LatinIME extends InputMethodService implements
+     public void onWindowHidden() {
+         super.onWindowHidden();
+         Log.i(TAG, "onWindowHidden");
++        helium314.keyboard.latin.glass.LiquidGlass.stop();
+         closeMainKeyboard();
+         clearNavigationBarColor();
+     }
+diff --git a/app/src/main/java/helium314/keyboard/latin/glass/CaptureService.kt b/app/src/main/java/helium314/keyboard/latin/glass/CaptureService.kt
+new file mode 100644
+index 0000000..1b71aa0
+--- /dev/null
++++ b/app/src/main/java/helium314/keyboard/latin/glass/CaptureService.kt
+@@ -0,0 +1,65 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package helium314.keyboard.latin.glass
++
++import android.graphics.Rect
++import android.hardware.HardwareBuffer
++import android.os.Bundle
++import android.os.IBinder
++import android.view.SurfaceControl
++import kotlin.system.exitProcess
++
++/** Runs in a Shizuku process as the shell user, which may capture the screen. */
++class CaptureService : ICaptureService.Stub() {
++    private val screenCapture: String by lazy {
++        listOf("android.window.ScreenCaptureInternal", "android.window.ScreenCapture")
++            .first { runCatching { Class.forName(it) }.isSuccess }
++    }
++
++    private val windowManager: Any by lazy {
++        val binder = Class.forName("android.os.ServiceManager")
++            .getMethod("getService", String::class.java).invoke(null, "window")
++        Class.forName("android.view.IWindowManager\$Stub")
++            .getMethod("asInterface", IBinder::class.java).invoke(null, binder)!!
++    }
++
++    override fun capture(args: Bundle): Bundle = try {
++        args.classLoader = SurfaceControl::class.java.classLoader
++        @Suppress("DEPRECATION")
++        val layer = args.getParcelable<SurfaceControl>("layer")!!
++        @Suppress("DEPRECATION")
++        val crop = args.getParcelable<Rect>("crop")!!
++
++        val builderClass = Class.forName("$screenCapture\$CaptureArgs\$Builder")
++        val builder = builderClass.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
++        call(builder, "setSourceCrop", crop)
++        call(builder, "setExcludeLayers", arrayOf(layer))
++        runCatching { call(builder, "setFrameScale", SCALE) }
++        val captureArgs = call(builder, "build")
++
++        val listener = Class.forName(screenCapture).getMethod("createSyncCaptureListener").invoke(null)!!
++        call(windowManager, "captureDisplay", 0, captureArgs, listener)
++        val shot = call(listener, "getBuffer") ?: error("empty capture")
++        val buffer = call(shot, "getHardwareBuffer") as HardwareBuffer
++        Bundle().apply { putParcelable("buffer", buffer) }
++    } catch (e: Throwable) {
++        val cause = generateSequence(e) { it.cause }.last()
++        Bundle().apply { putString("error", cause.toString()) }
++    }
++
++    override fun destroy() {
++        exitProcess(0)
++    }
++
++    private fun call(target: Any, name: String, vararg params: Any?): Any? {
++        val method = generateSequence<Class<*>>(target.javaClass) { it.superclass }
++            .flatMap { it.declaredMethods.asSequence() }
++            .firstOrNull { it.name == name && it.parameterTypes.size == params.size }
++            ?: throw NoSuchMethodException("${target.javaClass.name}.$name")
++        method.isAccessible = true
++        return method.invoke(target, *params)
++    }
++
++    companion object {
++        const val SCALE = 0.5f
++    }
++}
+diff --git a/app/src/main/java/helium314/keyboard/latin/glass/GlassDrawable.kt b/app/src/main/java/helium314/keyboard/latin/glass/GlassDrawable.kt
+new file mode 100644
+index 0000000..c726e81
+--- /dev/null
++++ b/app/src/main/java/helium314/keyboard/latin/glass/GlassDrawable.kt
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package helium314.keyboard.latin.glass
++
++import android.content.Context
++import android.graphics.*
++import android.graphics.drawable.Drawable
++import androidx.annotation.RequiresApi
++
++@RequiresApi(33)
++class GlassDrawable(private val context: Context) : Drawable() {
++    private val shader = RuntimeShader(SOURCE)
++    private val node = RenderNode("liquid_glass")
++    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
++    private var frame: Bitmap? = null
++
++    fun setFrame(bitmap: Bitmap) {
++        frame = bitmap
++        invalidateSelf()
++    }
++
++    override fun draw(canvas: Canvas) {
++        val bitmap = frame ?: return
++        if (!canvas.isHardwareAccelerated || bounds.isEmpty) return
++        val dp = context.resources.displayMetrics.density
++        fun value(item: GlassPrefs.Item) = GlassPrefs.get(context, item).toFloat()
++        val width = bounds.width()
++        val height = bounds.height()
++
++        node.setPosition(0, 0, width, height)
++        val recording = node.beginRecording()
++        recording.drawBitmap(bitmap, null, Rect(0, 0, width, height), paint)
++        node.endRecording()
++
++        shader.setFloatUniform("size", width.toFloat(), height.toFloat())
++        shader.setFloatUniform("radius", value(GlassPrefs.CORNER) * dp)
++        shader.setFloatUniform("bend", value(GlassPrefs.BEND) * dp)
++        shader.setFloatUniform("edge", maxOf(value(GlassPrefs.EDGE), 1f) * dp)
++        shader.setFloatUniform("split", value(GlassPrefs.SPLIT) / 100f)
++        shader.setFloatUniform("light", value(GlassPrefs.LIGHT) / 100f)
++        shader.setFloatUniform("tint", 1f - value(GlassPrefs.TINT) / 100f)
++        shader.setFloatUniform("tintAmount", value(GlassPrefs.TINT_AMOUNT) / 100f)
++
++        var effect = RenderEffect.createRuntimeShaderEffect(shader, "content")
++        val blur = value(GlassPrefs.BLUR) * dp
++        if (blur > 0f)
++            effect = RenderEffect.createChainEffect(effect, RenderEffect.createBlurEffect(blur, blur, Shader.TileMode.CLAMP))
++        node.setRenderEffect(effect)
++
++        canvas.save()
++        canvas.translate(bounds.left.toFloat(), bounds.top.toFloat())
++        canvas.drawRenderNode(node)
++        canvas.restore()
++    }
++
++    override fun setAlpha(alpha: Int) {}
++    override fun setColorFilter(colorFilter: ColorFilter?) {}
++    @Deprecated("Deprecated in Java")
++    override fun getOpacity() = PixelFormat.TRANSLUCENT
++
++    companion object {
++        private const val SOURCE = """
++            uniform shader content;
++            uniform float2 size;
++            uniform float radius;
++            uniform float bend;
++            uniform float edge;
++            uniform float split;
++            uniform float light;
++            uniform float tint;
++            uniform float tintAmount;
++
++            half4 sampleAt(float2 p) {
++                return content.eval(clamp(p, float2(0.5), size - 0.5));
++            }
++
++            half4 main(float2 p) {
++                // distance to the rim (left, right, top and the two top corners) and its outward direction
++                float cx = clamp(p.x, radius, size.x - radius);
++                float d;
++                float2 n;
++                if (p.y < radius && p.x != cx) {
++                    float2 v = p - float2(cx, radius);
++                    d = radius - length(v);
++                    n = v / max(length(v), 0.001);
++                } else {
++                    float side = min(p.x, size.x - p.x);
++                    d = min(side, p.y);
++                    n = side < p.y ? float2(p.x < size.x * 0.5 ? -1.0 : 1.0, 0.0) : float2(0.0, -1.0);
++                }
++                float alpha = clamp(d + 0.5, 0.0, 1.0);
++
++                float rim = clamp(1.0 - d / edge, 0.0, 1.0);
++                float2 shift = n * rim * rim * bend;
++                half3 color = half3(
++                    sampleAt(p - shift * (1.0 + split)).r,
++                    sampleAt(p - shift).g,
++                    sampleAt(p - shift * (1.0 - split)).b);
++
++                color = mix(color, half3(tint), tintAmount);
++                float glow = pow(rim, 6.0) * light * (0.6 + 0.4 * max(-n.y, 0.0));
++                color = min(color + half3(glow), half3(1.0));
++                return half4(color * alpha, alpha);
++            }
++        """
++    }
++}
+diff --git a/app/src/main/java/helium314/keyboard/latin/glass/GlassPrefs.kt b/app/src/main/java/helium314/keyboard/latin/glass/GlassPrefs.kt
+new file mode 100644
+index 0000000..7845866
+--- /dev/null
++++ b/app/src/main/java/helium314/keyboard/latin/glass/GlassPrefs.kt
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package helium314.keyboard.latin.glass
++
++import android.content.Context
++import android.content.SharedPreferences
++
++object GlassPrefs {
++    class Item(val key: String, val title: String, val default: Int, val max: Int)
++
++    val CORNER = Item("corner", "Top corner curve (dp)", 28, 80)
++    val BLUR = Item("blur", "Blur (dp)", 8, 40)
++    val BEND = Item("bend", "Refraction strength (dp)", 30, 80)
++    val EDGE = Item("edge", "Refraction edge width (dp)", 24, 80)
++    val SPLIT = Item("split", "Light splitting (%)", 25, 100)
++    val LIGHT = Item("light", "Edge light (%)", 35, 100)
++    val TINT = Item("tint", "Tint darkness: 0 white, 100 black", 50, 100)
++    val TINT_AMOUNT = Item("tint_amount", "Tint amount (%)", 12, 90)
++    val KEYS = Item("keys", "Key background opacity (%)", 43, 100)
++    val ALL = listOf(CORNER, BLUR, BEND, EDGE, SPLIT, LIGHT, TINT, TINT_AMOUNT, KEYS)
++    const val FLOAT = "float_over_apps"
++
++    fun of(context: Context): SharedPreferences = context.getSharedPreferences("liquid_glass", Context.MODE_PRIVATE)
++    fun get(context: Context, item: Item) = of(context).getInt(item.key, item.default)
++}
+diff --git a/app/src/main/java/helium314/keyboard/latin/glass/GlassSettingsActivity.kt b/app/src/main/java/helium314/keyboard/latin/glass/GlassSettingsActivity.kt
+new file mode 100644
+index 0000000..1b26b47
+--- /dev/null
++++ b/app/src/main/java/helium314/keyboard/latin/glass/GlassSettingsActivity.kt
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package helium314.keyboard.latin.glass
++
++import android.app.Activity
++import android.os.Bundle
++import android.widget.*
++
++class GlassSettingsActivity : Activity() {
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        build()
++    }
++
++    private fun build() {
++        val prefs = GlassPrefs.of(this)
++        val pad = (20 * resources.displayMetrics.density).toInt()
++        val list = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            setPadding(pad, pad, pad, pad * 10)
++        }
++        list.addView(EditText(this).apply { hint = "Tap here to preview the keyboard" })
++        list.addView(Switch(this).apply {
++            text = "Float over apps (apps do not move up)"
++            isChecked = prefs.getBoolean(GlassPrefs.FLOAT, false)
++            setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(GlassPrefs.FLOAT, on).apply() }
++        })
++        for (item in GlassPrefs.ALL) {
++            val label = TextView(this).apply {
++                text = "${item.title}: ${GlassPrefs.get(context, item)}"
++                setPadding(0, pad, 0, 0)
++            }
++            list.addView(label)
++            list.addView(SeekBar(this).apply {
++                max = item.max
++                progress = GlassPrefs.get(context, item)
++                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
++                    override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
++                        label.text = "${item.title}: $value"
++                        prefs.edit().putInt(item.key, value).apply()
++                    }
++                    override fun onStartTrackingTouch(bar: SeekBar) {}
++                    override fun onStopTrackingTouch(bar: SeekBar) {}
++                })
++            })
++        }
++        list.addView(Button(this).apply {
++            text = "Reset to defaults"
++            setOnClickListener {
++                prefs.edit().clear().apply()
++                build()
++            }
++        })
++        setContentView(ScrollView(this).apply {
++            fitsSystemWindows = true
++            addView(list)
++        })
++    }
++}
+diff --git a/app/src/main/java/helium314/keyboard/latin/glass/LiquidGlass.kt b/app/src/main/java/helium314/keyboard/latin/glass/LiquidGlass.kt
+new file mode 100644
+index 0000000..7a75b2b
+--- /dev/null
++++ b/app/src/main/java/helium314/keyboard/latin/glass/LiquidGlass.kt
+@@ -0,0 +1,189 @@
++// SPDX-License-Identifier: GPL-3.0-only
++package helium314.keyboard.latin.glass
++
++import android.content.ComponentName
++import android.content.Context
++import android.content.ServiceConnection
++import android.content.pm.PackageManager
++import android.graphics.Bitmap
++import android.graphics.Rect
++import android.hardware.HardwareBuffer
++import android.os.*
++import android.view.SurfaceControl
++import android.view.View
++import android.widget.Toast
++import helium314.keyboard.keyboard.KeyboardView
++import helium314.keyboard.latin.R
++import helium314.keyboard.latin.utils.Log
++import org.lsposed.hiddenapibypass.HiddenApiBypass
++import rikka.shizuku.Shizuku
++import java.lang.ref.WeakReference
++
++object LiquidGlass {
++    private const val TAG = "LiquidGlass"
++    private const val REQUEST = 7001
++    private const val FRAME_MS = 33L
++
++    /** true while glass is drawn, then the app underneath must not be resized */
++    @JvmStatic
++    var active = false
++        private set
++
++    private var target = WeakReference<View>(null)
++    private var drawable: Any? = null
++    private var service: ICaptureService? = null
++    private var binding = false
++    private var asked = false
++    private var running = false
++    private var errorShown = false
++    private val main = Handler(Looper.getMainLooper())
++    private val worker by lazy { Handler(HandlerThread("glass").apply { start() }.looper) }
++
++    private val connection = object : ServiceConnection {
++        override fun onServiceConnected(name: ComponentName, binder: IBinder) {
++            service = ICaptureService.Stub.asInterface(binder)
++            binding = false
++        }
++
++        override fun onServiceDisconnected(name: ComponentName) {
++            service = null
++            binding = false
++        }
++    }
++
++    @JvmStatic
++    fun floatOverApps(context: Context) = active && GlassPrefs.of(context).getBoolean(GlassPrefs.FLOAT, false)
++
++    @JvmStatic
++    fun attach(frame: View) {
++        if (Build.VERSION.SDK_INT < 33) return
++        target = WeakReference(frame)
++        drawable = null
++    }
++
++    @JvmStatic
++    fun start() {
++        if (Build.VERSION.SDK_INT < 33 || running) return
++        running = true
++        main.post(tick)
++    }
++
++    @JvmStatic
++    fun stop() {
++        running = false
++        main.removeCallbacks(tick)
++    }
++
++    private val tick: Runnable = object : Runnable {
++        override fun run() {
++            if (!running || Build.VERSION.SDK_INT < 33) return
++            val view = target.get()
++            val capture = service
++            if (view == null || view.width == 0 || view.height == 0 || !ready(view.context) || capture == null) {
++                main.postDelayed(this, 500)
++                return
++            }
++            val args = runCatching { captureArgs(view) }.getOrElse {
++                report(view.context, it.toString())
++                return
++            }
++            worker.post {
++                val result = runCatching { capture.capture(args) }
++                main.post { onFrame(result) }
++            }
++        }
++    }
++
++    private fun ready(context: Context): Boolean {
++        try {
++            if (!Shizuku.pingBinder()) return false
++            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
++                if (!asked) {
++                    asked = true
++                    Shizuku.requestPermission(REQUEST)
++                }
++                return false
++            }
++            if (service == null && !binding) {
++                binding = true
++                val args = Shizuku.UserServiceArgs(ComponentName(context.packageName, CaptureService::class.java.name))
++                    .daemon(false)
++                    .processNameSuffix("capture")
++                    .version(1)
++                Shizuku.bindUserService(args, connection)
++            }
++            return true
++        } catch (e: Exception) {
++            binding = false
++            report(context, e.toString())
++            return false
++        }
++    }
++
++    private fun captureArgs(view: View): Bundle {
++        // the keyboard window's own layer, left out of the capture to avoid a feedback loop
++        val root = view.rootView.rootSurfaceControl ?: error("no root surface")
++        val layer = HiddenApiBypass.invoke(root.javaClass, root, "getSurfaceControl") as SurfaceControl
++        val pos = IntArray(2)
++        view.getLocationOnScreen(pos)
++        return Bundle().apply {
++            putParcelable("layer", layer)
++            putParcelable("crop", Rect(pos[0], pos[1], pos[0] + view.width, pos[1] + view.height))
++        }
++    }
++
++    private fun onFrame(result: Result<Bundle>) {
++        if (Build.VERSION.SDK_INT < 33) return
++        val view = target.get()
++        if (view == null) {
++            main.postDelayed(tick, 500)
++            return
++        }
++        val bundle = result.getOrElse {
++            service = null
++            report(view.context, it.toString())
++            main.postDelayed(tick, 2000)
++            return
++        }
++        bundle.classLoader = HardwareBuffer::class.java.classLoader
++        @Suppress("DEPRECATION")
++        val buffer = bundle.getParcelable<HardwareBuffer>("buffer")
++        if (buffer == null) {
++            report(view.context, bundle.getString("error") ?: "no frame")
++            main.postDelayed(tick, 2000)
++            return
++        }
++        val bitmap = Bitmap.wrapHardwareBuffer(buffer, null)
++        buffer.close()
++        if (bitmap != null) {
++            var glass = drawable as GlassDrawable?
++            if (glass == null) {
++                glass = GlassDrawable(view.context)
++                drawable = glass
++                view.background = glass
++                clearBackgrounds(view)
++                active = true
++                view.requestLayout()
++            }
++            val alpha = GlassPrefs.get(view.context, GlassPrefs.KEYS) * 255 / 100
++            view.findViewById<KeyboardView>(R.id.keyboard_view)?.setGlassKeyAlpha(alpha)
++            glass.setFrame(bitmap)
++        }
++        if (running) {
++            main.removeCallbacks(tick)
++            main.postDelayed(tick, FRAME_MS)
++        }
++    }
++
++    private fun clearBackgrounds(frame: View) {
++        listOf(R.id.strip_container, R.id.suggestion_strip_view, R.id.keyboard_view_wrapper, R.id.keyboard_view)
++            .forEach { frame.findViewById<View>(it)?.background?.mutate()?.alpha = 0 }
++    }
++
++    private fun report(context: Context, message: String) {
++        Log.w(TAG, message)
++        if (errorShown) return
++        errorShown = true
++        Toast.makeText(context, "Liquid glass: $message", Toast.LENGTH_LONG).show()
++    }
++}
